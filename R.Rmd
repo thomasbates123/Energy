@@ -1,0 +1,256 @@
+---
+title: "GermanyEnergy"
+author: "me"
+date: "2025-11-10"
+output: html_document
+---
+
+```{r}
+library(tidyr)
+library(dplyr)
+```
+
+
+```{r libraries}
+library(readr)
+library(dplyr)
+library(purrr)
+library(stringr)
+library(timechange)
+library(lubridate)
+library(tidyr)
+library(keras)
+```
+
+
+```{r}
+prices <- read_delim("Day-ahead_prices_202311110000_202511120100_Quarterhour (1).csv", 
+    delim = ";", escape_double = FALSE, trim_ws = TRUE)
+
+consumption  <- read_delim("Actual_consumption_202311110000_202511120100_Quarterhour.csv", 
+    delim = ";", escape_double = FALSE, trim_ws = TRUE)
+
+
+
+generation <- read_delim("Actual_generation_202510310100_202511110100_Quarterhour.csv", 
+    delim = ";", escape_double = FALSE, trim_ws = TRUE)
+
+
+
+balancing <- read_delim("Balancing_energy_202311110000_202511120100_Quarterhour_Month.csv", 
+    delim = ";", escape_double = FALSE, trim_ws = TRUE)
+
+
+```
+
+```{r joining tables}
+
+merged_data <- list(prices, consumption, generation, balancing) %>%
+  reduce(full_join, by = "Start date")
+
+merged_data <- merged_data %>% dplyr::select(-c(20,16,25:37:40,42)) %>% 
+  rename("End Date" = "End date.x")
+
+
+colnames(merged_data) <- colnames(merged_data) %>%
+  str_replace_all("\\[€/MWh\\]\\s*Original resolutions", "") %>%  # remove unit text
+  str_replace_all("Original resolutions", "") %>%                # remove remaining phrases
+  str_replace_all("\\.x|\\.y", "") %>%                           # remove suffixes from joins
+  str_replace_all("[^A-Za-z0-9 ]", "") %>%                       # remove special chars like ∅ or /
+  str_trim() %>%                                                 # remove extra spaces
+  str_replace_all("\\s+", "_")                                   # replace spaces with underscores
+
+merged_data <- merged_data %>%
+  mutate(
+    # Convert date columns (they include time info → use mdy_hms)
+    Start_date = mdy_hms(Start_date),
+    End_Date   = mdy_hms(End_Date)
+  ) %>%
+  # Convert all other columns to numeric
+  mutate(across(
+    .cols = -c(Start_date, End_Date),
+    .fns = ~ as.numeric(gsub(",", "", .))  # remove commas and convert to numeric
+  ))
+
+
+```
+
+
+
+```{r}
+summary(merged_data)
+
+
+```
+
+
+
+```{r}
+data = merged_data %>% select(-c(1,2)) %>% drop_na()
+summary(data)
+```
+
+
+```{r NN}
+library(dplyr)
+library(tidyr)
+library(abind)
+library(keras)
+
+# -----------------------------
+# 1. Prepare Data
+# -----------------------------
+data_NN <- merged_data %>%
+  arrange(Start_date) %>%
+  dplyr::select(-End_Date) %>%
+  drop_na()
+
+# -----------------------------
+# 2. Scale numeric columns
+# -----------------------------
+scale_data <- function(df) {
+  df %>% mutate(across(where(is.numeric), scale))
+}
+
+scaled <- scale_data(data_NN)
+
+# -----------------------------
+# 3. Create supervised sequences
+# -----------------------------
+make_supervised <- function(df, input_steps = 96, output_steps = 96) {
+  x <- list()
+  y <- list()
+  n <- nrow(df)
+  for (i in seq_len(n - input_steps - output_steps)) {
+    x[[i]] <- as.matrix(df[i:(i + input_steps - 1), ])
+    y[[i]] <- df$GermanyLuxembourg[(i + input_steps):(i + input_steps + output_steps - 1)]
+  }
+  list(
+    x = abind::abind(x, along = 3),
+    y = abind::abind(y, along = 2)
+  )
+}
+
+seqs <- make_supervised(scaled, input_steps = 96, output_steps = 96)
+
+# Convert to [samples, timesteps, features] and [samples, outputs]
+x <- aperm(seqs$x, c(3, 1, 2))
+y <- t(seqs$y)
+
+# -----------------------------
+# 4. Split train/test sets ✅
+# -----------------------------
+n_samples <- dim(x)[1]
+train_size <- floor(0.8 * n_samples)
+
+x_train <- x[1:train_size,,]
+y_train <- y[1:train_size,]
+
+x_test <- x[(train_size+1):n_samples,,]
+y_test <- y[(train_size+1):n_samples,]
+
+# check shapes
+dim(x_train)
+dim(y_train)
+
+# -----------------------------
+# 5. Build and train LSTM
+# -----------------------------
+n_timesteps <- dim(x_train)[2]
+n_features <- dim(x_train)[3]
+n_outputs  <- dim(y_train)[2]
+
+model <- keras_model_sequential() %>%
+  layer_lstm(units = 128, input_shape = c(n_timesteps, n_features)) %>%
+  layer_dropout(0.2) %>%
+  layer_dense(units = n_outputs)
+
+model %>% compile(
+  loss = "mse",
+  optimizer = optimizer_adam(learning_rate = 0.001)
+)
+
+summary(model)
+
+history <- model %>% fit(
+  x_train, y_train,
+  epochs = 30,
+  batch_size = 32,
+  validation_split = 0.2
+)
+
+plot(history)
+
+# -----------------------------
+# 6. Predict and visualize
+# -----------------------------
+pred <- model %>% predict(x_test)
+
+plot(y_test[1,], type='l', col='blue', lwd=2,
+     main="1-day forecast (next 96 points)")
+lines(pred[1,], col='red', lwd=2)
+legend("topleft", legend=c("Actual","Predicted"), col=c("blue","red"), lwd=2)
+
+
+```
+
+```{r}
+install_tensorflow()
+```
+
+
+```{r}
+
+model <- glm(formula = names( GermanyLuxembourg ~ ., data = data, family = gaussian()))
+
+sumary(model)
+
+plot(model,1)
+plot(model,2)
+plot(model,3)
+plot(model,4)
+
+```
+
+```{r}
+set.seed(123)  # for reproducibility
+
+# 70% train, 30% test
+sample_index <- sample(seq_len(nrow(prices)), size = 0.7 * nrow(prices))
+
+train_data <- prices[sample_index, ]
+test_data  <- prices[-sample_index, ]
+
+# Define response and predictors
+response_col <- names(prices)[1]
+predictors <- names(prices)[-1]
+
+# Create formula
+formula_glm <- as.formula(
+  paste(response_col, "~", paste(predictors, collapse = " + "))
+)
+
+# Fit GLM on training data
+model <- glm(formula_glm, data = train_data, family = gaussian())
+
+# Make predictions on test set
+y_pred <- predict(model, newdata = test_data)
+
+# Actual values
+y_test <- test_data[[response_col]]
+
+# Simple performance metrics
+mse <- mean((y_test - y_pred)^2)
+rmse <- sqrt(mse)
+
+cat("MSE:", mse, "\n")
+cat("RMSE:", rmse, "\n")
+
+# Optional: plot predicted vs actual
+plot(y_test, y_pred, 
+     xlab = "Actual", ylab = "Predicted", 
+     main = paste("Predicted vs Actual:", response_col))
+abline(a = 0, b = 1, col = "red")  # ideal line
+
+```
+
